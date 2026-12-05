@@ -1,0 +1,249 @@
+name: Build Learn German
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    # iPhone / any-browser version, published on GitHub Pages; the same app goes into the Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      deploy: ${{ steps.webchanged.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Did the iPhone app change?
+        id: webchanged
+        run: |
+          live=$(curl -fsL https://beholdmeme.github.io/LearnGerman/js/app.js | grep -o "APP_VERSION = '[^']*'" | grep -o -- '-[0-9a-f]*' | tr -d -) || true
+          echo "live build: ${live:-unknown}"
+          if [ -z "$live" ] || ! git cat-file -e "$live^{commit}" 2>/dev/null; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "live build unknown - will publish"
+          elif git diff --name-only "$live" HEAD | grep -qE '^(web/|tools/|ci/test.wav)'; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "iPhone app changed since $live - will publish"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"; echo "::notice::iPhone app unchanged - site not republished"
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng > /dev/null
+          pip install -q sentencepiece==0.2.0 pillow==11.0.0
+
+      - name: Cached model downloads
+        uses: actions/cache@v4
+        with:
+          path: .model-cache
+          key: models-de-v1
+
+      - name: Download models
+        run: bash tools/fetch_models.sh models 2>&1 | grep -v '^ ' | grep -v '%' | tail -20
+
+      - name: Learning data (lessons, pronunciation dictionary)
+        run: |
+          node tools/build_learn.js words content_words.txt
+          python tools/make_dict.py tools/data/de_50k.txt content_words.txt pron.tsv
+          node tools/build_learn.js build pron.tsv models/mt/de-en/spm_source.tsv models/learn
+
+      - name: Test tools
+        working-directory: web/test
+        run: |
+          run() { "$@" > step.log 2>&1 || { tail -30 step.log | sed 's/^/::error::/'; exit 1; }; }
+          run npm install --no-audit --no-fund
+          run npx playwright install --with-deps chromium webkit
+
+      - name: Check the app logic (numbers, pronunciation, translation)
+        run: node web/test/node_test.js models
+
+      - name: Speech engine (WebAssembly)
+        id: wasm
+        run: |
+          mkdir -p sherpa-wasm
+          ok=1
+          for f in sherpa-onnx-wasm-web.js sherpa-onnx-wasm-web.wasm sherpa-onnx-asr.js sherpa-onnx-tts.js; do
+            curl -fsSL --retry 3 -o sherpa-wasm/$f https://beholdmeme.github.io/FieldTranslator/vendor/$f || ok=0
+          done
+          [ -s sherpa-wasm/sherpa-onnx-wasm-web.wasm ] || ok=0
+          echo "have=$ok" >> "$GITHUB_OUTPUT"
+          ls -la sherpa-wasm
+
+      - name: Cached speech engine build
+        if: steps.wasm.outputs.have != '1'
+        id: wasmcache
+        uses: actions/cache@v4
+        with:
+          path: sherpa-build
+          key: sherpa-wasm-web-1.13.8-v1
+
+      - name: Build speech engine (sherpa-onnx -> WebAssembly)
+        if: steps.wasm.outputs.have != '1' && steps.wasmcache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git ../emsdk
+          ../emsdk/emsdk install 4.0.23
+          ../emsdk/emsdk activate 4.0.23
+          source ../emsdk/emsdk_env.sh
+          git clone --depth 1 -b v1.13.8 https://github.com/k2-fsa/sherpa-onnx.git ../sherpa-onnx
+          cd ../sherpa-onnx
+          sed -i 's/INITIAL_MEMORY=512MB/INITIAL_MEMORY=64MB/' wasm/wasm-common.cmake
+          sed -i 's/make -j3/make -j4/' build-wasm-simd-web.sh
+          ./build-wasm-simd-web.sh > build.log 2>&1 || { tail -60 build.log | sed 's/^/::error::/'; exit 1; }
+          mkdir -p $GITHUB_WORKSPACE/sherpa-build
+          cp build-wasm-simd-web/install/bin/wasm/web/sherpa-onnx-wasm-web.* $GITHUB_WORKSPACE/sherpa-build/
+          cp wasm/asr/sherpa-onnx-asr.js wasm/tts/sherpa-onnx-tts.js $GITHUB_WORKSPACE/sherpa-build/
+
+      - name: Use built speech engine
+        if: steps.wasm.outputs.have != '1'
+        run: rm -rf sherpa-wasm && cp -r sherpa-build sherpa-wasm
+
+      - name: Build web app
+        run: bash tools/build_web.sh models sherpa-wasm web/test/node_modules site
+
+      - name: Test in Chromium and WebKit (iPhone engine)
+        working-directory: web/test
+        timeout-minutes: 25
+        run: |
+          node smoke.js ../../site chromium "$PWD/../../ci/test.wav" > chromium.log 2>&1 & c=$!
+          node smoke.js ../../site webkit "$PWD/../../ci/test.wav" > webkit.log 2>&1 & w=$!
+          ok=0; wait $c || ok=1; wait $w || ok=1
+          cat chromium.log webkit.log
+          exit $ok
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-screenshots
+          path: web/test/shot-*.png
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: site
+          include-hidden-files: true
+          retention-days: 3
+
+      - name: Package site for GitHub Pages
+        run: |
+          rm -rf site/test
+          du -sh site
+          find site -size +95M -print | sed 's/^/::error::file too big for GitHub Pages: /' | grep . && exit 1 || true
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.webchanged.outputs.deploy == 'true'
+        with:
+          path: site
+
+  pages:
+    needs: web
+    if: needs.web.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  apk:
+    # Android: the same app as the iPhone version, packed into the APK with every model (fully offline).
+    # Separate from the iPhone site so a slow Android test can never hold up an iPhone update.
+    needs: web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android app
+        working-directory: android
+        run: |
+          set -o pipefail
+          A=app/src/main/assets
+          rm -rf "$A"; mkdir -p "$A/web"
+          rsync -a ../site/ "$A/web/" --exclude '.nojekyll'
+          du -sh "$A"
+          ./gradlew :app:assembleRelease --no-daemon 2>&1 | tee apk.log || {
+            grep -E "error:|FAILED|What went wrong" -A3 apk.log | head -40 | sed 's/^/::error::/'; exit 1; }
+          cp app/build/outputs/apk/release/app-release.apk ../LearnGerman.apk
+          ls -la ../LearnGerman.apk
+
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Test the APK on an Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          arch: x86_64
+          target: google_apis
+          ram-size: 4096M
+          disk-size: 6000M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash ci/android_selftest.sh LearnGerman.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LearnGerman-apk
+          path: LearnGerman.apk
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-screens
+          path: android-*.png
+          retention-days: 7
+
+  release:
+    needs: apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: LearnGerman-apk
+          path: out
+      - name: Publish "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest out/LearnGerman.apk \
+            --title "Latest build ($(date -u +%Y-%m-%d))" \
+            --notes "Offline German <-> English translator plus a learn-German course: finish the Learn section and you can read basic German. Android: download LearnGerman.apk on the phone and open it (allow 'install unknown apps') - same app as the iPhone version, fully offline. iPhone: open https://beholdmeme.github.io/LearnGerman/ in Safari and Add to Home Screen."

@@ -1,0 +1,17 @@
+node_modules/
+/models/
+/.model-cache/
+/site/
+/sherpa-wasm/
+/sherpa-build/
+/content_words.txt
+/pron.tsv
+web/test/shot-*.png
+web/test/*.log
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/
+android/local.properties
+*.apk
+__pycache__/
